@@ -77,14 +77,21 @@ pub fn build_index(mut config: Config, index_path: &Path) -> Result<crate::index
     let (ranked_files, _) =
         rank_files_with_manifest(&root_path, scanned_files, config.ranking_weights.clone())?;
     let redactor = build_redactor(config.redaction_mode, &config.redaction);
-    let graph = crate::module::graph::build(&ranked_files);
     let mut store = IndexStore::open(
         index_path,
         &root_path,
         &crate::index::config_fingerprint(&config),
         &crate::index::redaction_fingerprint(&config),
     )?;
-    let stale_paths = store.paths_needing_refresh(&ranked_files)?;
+    let snapshot = IndexStore::source_snapshot(&ranked_files)?;
+    let stale_paths = store.stale_from_snapshot(&snapshot)?;
+    let fingerprint = IndexStore::graph_fingerprint(&ranked_files, &snapshot);
+    let cached = match fingerprint.as_deref() {
+        Some(key) => store.cached_graph(&ranked_files, key)?,
+        None => None,
+    };
+    let reused_graph = cached.is_some();
+    let graph = cached.unwrap_or_else(|| crate::module::graph::build(&ranked_files));
     let current_paths: HashSet<&str> =
         ranked_files.iter().map(|file| file.relative_path.as_str()).collect();
     let mut chunks: Vec<Chunk> = store
@@ -97,7 +104,15 @@ pub fn build_index(mut config: Config, index_path: &Path) -> Result<crate::index
     for file in ranked_files.iter().filter(|file| stale_paths.contains(&file.relative_path)) {
         chunks.extend(process_file(file, Some(&redactor), &config, None)?.chunks);
     }
-    store.refresh(&ranked_files, &chunks, &graph, &root_path)
+    store.refresh_checked(
+        &ranked_files,
+        &chunks,
+        &graph,
+        &root_path,
+        Some(&snapshot),
+        fingerprint.as_deref(),
+        reused_graph,
+    )
 }
 
 pub fn execute(config: Config, options: ExportExecutionOptions) -> Result<ExportOutcome> {

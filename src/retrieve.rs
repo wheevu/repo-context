@@ -90,6 +90,22 @@ pub fn build_plan(
     let absolute_by_relative: HashMap<&str, PathBuf> =
         files.iter().map(|file| (file.relative_path.as_str(), normalize_abs(&file.path))).collect();
 
+    let mut relative_by_absolute = HashMap::new();
+    for (relative, absolute) in &absolute_by_relative {
+        relative_by_absolute
+            .entry(absolute.clone())
+            .and_modify(|old: &mut &str| {
+                if *relative < *old {
+                    *old = relative;
+                }
+            })
+            .or_insert(*relative);
+    }
+    let mut chunks_by_path: HashMap<&str, Vec<&Chunk>> = HashMap::new();
+    for chunk in chunks {
+        chunks_by_path.entry(chunk.path.as_str()).or_default().push(chunk);
+    }
+
     let mut evidence_by_chunk = HashMap::new();
     let mut seed_indexes = Vec::new();
     for (index, chunk) in chunks.iter().enumerate() {
@@ -138,10 +154,9 @@ pub fn build_plan(
         let Some(seed_abs) = absolute_by_relative.get(seed.path.as_str()) else { continue };
 
         for (path, depth, reason, decay) in graph_neighbors(graph, seed_abs) {
-            let relative = relative_path_for(&path, files_by_relative.values().copied());
-            let Some(relative) = relative else { continue };
+            let Some(relative) = relative_by_absolute.get(&path) else { continue };
             let score = seed_score * decay.powi(depth as i32);
-            support_files.push((relative, score, depth, reason.to_string()));
+            support_files.push((relative.to_string(), score, depth, reason.to_string()));
         }
 
         for file in files {
@@ -177,7 +192,7 @@ pub fn build_plan(
             continue;
         }
         selected_support.insert(relative.clone());
-        for chunk in chunks.iter().filter(|chunk| chunk.path == relative) {
+        for &chunk in chunks_by_path.get(relative.as_str()).into_iter().flatten() {
             if support_chunk_count >= MAX_SUPPORT_CHUNKS {
                 break;
             }
@@ -291,13 +306,6 @@ fn graph_neighbors(graph: &ImportGraph, start: &Path) -> Vec<(PathBuf, usize, &'
         }
     }
     out
-}
-
-fn relative_path_for<'a>(
-    path: &Path,
-    mut files: impl Iterator<Item = &'a FileInfo>,
-) -> Option<String> {
-    files.find(|file| normalize_abs(&file.path) == path).map(|file| file.relative_path.clone())
 }
 
 fn is_repository_anchor(file: &FileInfo) -> bool {

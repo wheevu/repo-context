@@ -30,37 +30,37 @@ pub fn score_query_against_chunks(chunks: &[Chunk], query: &str) -> Vec<f64> {
         return vec![0.0; chunks.len()];
     }
 
-    let mut docs: Vec<Vec<String>> = Vec::with_capacity(chunks.len());
+    let query_set: HashSet<&str> = query_terms.iter().map(String::as_str).collect();
+    let mut docs: Vec<(usize, HashMap<String, usize>)> = Vec::with_capacity(chunks.len());
     let mut doc_freq: HashMap<String, usize> = HashMap::new();
     let mut total_len = 0usize;
 
     for chunk in chunks {
         let tokens = tokenize(&chunk.content);
-        total_len += tokens.len();
-
-        let unique: HashSet<String> = tokens.iter().cloned().collect();
-        for term in unique {
-            *doc_freq.entry(term).or_insert(0) += 1;
+        let len = tokens.len();
+        total_len += len;
+        let mut term_freq = HashMap::new();
+        for term in tokens {
+            if query_set.contains(term.as_str()) {
+                *term_freq.entry(term).or_insert(0) += 1;
+            }
         }
-
-        docs.push(tokens);
+        for term in term_freq.keys() {
+            *doc_freq.entry(term.clone()).or_insert(0) += 1;
+        }
+        docs.push((len, term_freq));
     }
 
     let avg_doc_len = (total_len as f64 / chunks.len() as f64).max(1.0);
     let total_docs = chunks.len() as f64;
 
     docs.into_iter()
-        .map(|doc_tokens| {
-            if doc_tokens.is_empty() {
+        .map(|(len, term_freq)| {
+            if len == 0 {
                 return 0.0;
             }
 
-            let mut term_freq: HashMap<&str, usize> = HashMap::new();
-            for term in &doc_tokens {
-                *term_freq.entry(term.as_str()).or_insert(0) += 1;
-            }
-
-            let dl = doc_tokens.len() as f64;
+            let dl = len as f64;
             query_terms.iter().fold(0.0, |acc, term| {
                 let tf = *term_freq.get(term.as_str()).unwrap_or(&0) as f64;
                 if tf <= 0.0 {

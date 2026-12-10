@@ -87,6 +87,7 @@ pub fn run(args: IndexArgs) -> Result<()> {
     println!("  updated files: {}", refresh.updated_files);
     println!("  removed files: {}", refresh.removed_files);
     println!("  chunks: {}", refresh.indexed_chunks);
+    println!("  graph cache: {}", if refresh.reused_graph { "hit" } else { "rebuilt" });
     Ok(())
 }
 

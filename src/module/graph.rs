@@ -6,6 +6,14 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
+// Each literal is compiled once, even when its resolver runs for many files.
+macro_rules! graph_regex {
+    ($pattern:literal, $message:literal) => {{
+        static REGEX: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+        REGEX.get_or_init(|| Regex::new($pattern).expect($message))
+    }};
+}
+
 /// Directed graph where edges point from importer to imported file.
 #[derive(Debug, Clone, Default)]
 pub struct ImportGraph {
@@ -37,6 +45,10 @@ pub fn build(files: &[FileInfo]) -> ImportGraph {
 
     for file in &ordered_files {
         let source = normalize_abs(&file.path);
+        if !has_import_resolver(file) {
+            graph.edges.entry(source).or_default();
+            continue;
+        }
         let Ok((content, _)) = read_file_safe(&file.path, None, None) else { continue };
         let deps = dedup(imports_for(file, &content, &by_path, &rel_to_abs));
         for dep in deps {
@@ -217,6 +229,59 @@ pub fn depths(graph: &ImportGraph, entry: &Path) -> HashMap<PathBuf, usize> {
     depths
 }
 
+/// True for resolvers depending only on scanned path identities and source text.
+pub(crate) fn cache_safe_resolver(file: &FileInfo) -> bool {
+    !has_import_resolver(file)
+        || matches!(
+            file.extension.to_ascii_lowercase().as_str(),
+            ".py" | "py" | ".gd" | ".tscn" | ".tres" | ".godot" | ".gdshader" | ".gdshaderinc"
+        )
+}
+
+fn has_import_resolver(file: &FileInfo) -> bool {
+    matches!(
+        file.extension.to_ascii_lowercase().as_str(),
+        ".ts"
+            | ".tsx"
+            | ".js"
+            | ".jsx"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | ".svelte"
+            | "svelte"
+            | ".py"
+            | "py"
+            | ".rs"
+            | "rs"
+            | ".go"
+            | "go"
+            | ".c"
+            | ".cc"
+            | ".cpp"
+            | ".cxx"
+            | ".h"
+            | ".hh"
+            | ".hpp"
+            | ".hxx"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "cxx"
+            | "h"
+            | "hh"
+            | "hpp"
+            | "hxx"
+            | ".gd"
+            | ".tscn"
+            | ".tres"
+            | ".godot"
+            | ".gdshader"
+            | ".gdshaderinc"
+    )
+}
+
 fn imports_for(
     file: &FileInfo,
     content: &str,
@@ -232,6 +297,8 @@ fn imports_for(
         ".py" | "py" => python_imports(file, content, rel_to_abs),
         ".rs" | "rs" => rust_imports(&file.path, content, by_path),
         ".go" | "go" => go_imports(file, content, by_path),
+        ".c" | ".cc" | ".cpp" | ".cxx" | ".h" | ".hh" | ".hpp" | ".hxx" | "c" | "cc" | "cpp"
+        | "cxx" | "h" | "hh" | "hpp" | "hxx" => c_local_includes(&file.path, content, by_path),
         ".gd" | ".tscn" | ".tres" | ".godot" | ".gdshader" | ".gdshaderinc" => {
             godot_imports(content, rel_to_abs)
         }
@@ -239,8 +306,30 @@ fn imports_for(
     }
 }
 
+// Resolve only literal quoted includes beside the importer. Build-system include
+// directories, macros and system headers require compiler configuration.
+fn c_local_includes(
+    importer: &Path,
+    content: &str,
+    by_path: &HashMap<PathBuf, FileInfo>,
+) -> Vec<PathBuf> {
+    let Some(parent) = importer.parent() else { return Vec::new() };
+    let re =
+        graph_regex!(r#"(?m)^[ \t]*#[ \t]*include[ \t]*"([^"\r\n]+)""#, "valid C include regex");
+    re.captures_iter(content)
+        .filter_map(|cap| {
+            let include = Path::new(cap.get(1)?.as_str());
+            if include.is_absolute() {
+                return None;
+            }
+            let candidate = normalize_abs(&parent.join(include));
+            by_path.contains_key(&candidate).then_some(candidate)
+        })
+        .collect()
+}
+
 fn godot_imports(content: &str, rel_to_abs: &HashMap<String, PathBuf>) -> Vec<PathBuf> {
-    let re = Regex::new(r#"res://[^\"'\s)\],}]+"#).expect("valid Godot resource regex");
+    let re = graph_regex!(r#"res://[^\"'\s)\],}]+"#, "valid Godot resource regex");
     let mut out = Vec::new();
     for resource_path in re.find_iter(content).map(|matched| matched.as_str()) {
         let relative = resource_path.trim_start_matches("res://").replace('\\', "/");
@@ -252,16 +341,22 @@ fn godot_imports(content: &str, rel_to_abs: &HashMap<String, PathBuf>) -> Vec<Pa
 }
 
 fn js_imports(path: &Path, content: &str, by_path: &HashMap<PathBuf, FileInfo>) -> Vec<PathBuf> {
-    let static_import_re =
-        Regex::new(r#"(?m)\bimport\s+(?:[^'\"\n]+?\s+from\s+)?['\"]([^'\"]+)['\"]"#)
-            .expect("valid JavaScript static import regex");
-    let export_re =
-        Regex::new(r#"(?m)\bexport\s+(?:\*[^;\n]*?|\{[^}\n]*\})\s+from\s+['\"]([^'\"]+)['\"]"#)
-            .expect("valid JavaScript re-export regex");
-    let require_re = Regex::new(r#"(?m)\brequire\s*\(\s*['\"]([^'\"]+)['\"]\s*\)"#)
-        .expect("valid JavaScript require regex");
-    let dynamic_import_re = Regex::new(r#"(?m)\bimport\s*\(\s*['\"]([^'\"]+)['\"]\s*\)"#)
-        .expect("valid JavaScript dynamic import regex");
+    let static_import_re = graph_regex!(
+        r#"(?m)\bimport\s+(?:[^'\"\n]+?\s+from\s+)?['\"]([^'\"]+)['\"]"#,
+        "valid JavaScript static import regex"
+    );
+    let export_re = graph_regex!(
+        r#"(?m)\bexport\s+(?:\*[^;\n]*?|\{[^}\n]*\})\s+from\s+['\"]([^'\"]+)['\"]"#,
+        "valid JavaScript re-export regex"
+    );
+    let require_re = graph_regex!(
+        r#"(?m)\brequire\s*\(\s*['\"]([^'\"]+)['\"]\s*\)"#,
+        "valid JavaScript require regex"
+    );
+    let dynamic_import_re = graph_regex!(
+        r#"(?m)\bimport\s*\(\s*['\"]([^'\"]+)['\"]\s*\)"#,
+        "valid JavaScript dynamic import regex"
+    );
 
     let mut out = Vec::new();
     for re in [&static_import_re, &export_re, &require_re, &dynamic_import_re] {
@@ -291,7 +386,7 @@ fn svelte_imports(
     by_path: &HashMap<PathBuf, FileInfo>,
 ) -> Vec<PathBuf> {
     let script_re =
-        Regex::new(r#"(?s)<script(?:\s[^>]*)?>(.*?)</script>"#).expect("valid Svelte script regex");
+        graph_regex!(r#"(?s)<script(?:\s[^>]*)?>(.*?)</script>"#, "valid Svelte script regex");
     dedup(
         script_re
             .captures_iter(content)
@@ -306,10 +401,11 @@ fn python_imports(
     content: &str,
     rel_to_abs: &HashMap<String, PathBuf>,
 ) -> Vec<PathBuf> {
-    let from_re =
-        Regex::new(r#"(?m)^\s*from\s+([.]*[A-Za-z_][A-Za-z0-9_.]*|[.]+)\s+import\s+([^\n#]+)"#)
-            .expect("valid Python from-import regex");
-    let import_re = Regex::new(r#"(?m)^\s*import\s+([^\n#]+)"#).expect("valid Python import regex");
+    let from_re = graph_regex!(
+        r#"(?m)^\s*from\s+([.]*[A-Za-z_][A-Za-z0-9_.]*|[.]+)\s+import\s+([^\n#]+)"#,
+        "valid Python from-import regex"
+    );
+    let import_re = graph_regex!(r#"(?m)^\s*import\s+([^\n#]+)"#, "valid Python import regex");
     let mut out = Vec::new();
 
     for captures in from_re.captures_iter(content) {
@@ -399,11 +495,11 @@ fn rust_imports(path: &Path, content: &str, by_path: &HashMap<PathBuf, FileInfo>
     //   mod foo;    → foo.rs  or  foo/mod.rs
     //   mod foo { } → children at foo/bar.rs or foo/bar/mod.rs
     // Visibility and cfg guards are respected.
-    let mod_re = Regex::new(
+    let mod_re = graph_regex!(
         r#"(?m)^\s*(?:pub(?:\s*\(\s*crate\s*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*;"#,
-    )
-    .expect("valid mod regex");
-    let path_attr_re = Regex::new(r#"#\[path\s*=\s*"([^"]+)"\]"#).expect("valid path attr regex");
+        "valid mod regex"
+    );
+    let path_attr_re = graph_regex!(r#"#\[path\s*=\s*"([^"]+)"\]"#, "valid path attr regex");
 
     // Extract #[path] attributes to map custom module file paths.
     let path_attrs: HashMap<&str, &str> = path_attr_re
@@ -412,10 +508,10 @@ fn rust_imports(path: &Path, content: &str, by_path: &HashMap<PathBuf, FileInfo>
             // Find the mod declaration that follows this attribute.
             let pos = cap.get(0)?.end();
             let rest = &content[pos..];
-            let mod_follow = Regex::new(
+            let mod_follow = graph_regex!(
                 r#"\s*(?:pub(?:\s*\(\s*crate\s*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*[;{]"#,
-            )
-            .expect("valid mod follow regex");
+                "valid mod follow regex"
+            );
             mod_follow.captures(rest).map(|m| {
                 let name = m.get(1).unwrap().as_str();
                 (name, cap.get(1).unwrap().as_str())
@@ -469,10 +565,10 @@ fn rust_imports(path: &Path, content: &str, by_path: &HashMap<PathBuf, FileInfo>
 
     // Resolve crate, self, and super imports, including grouped forms such as
     // `use crate::{a, b::Thing};` and `pub use self::{a, b};`.
-    let use_re = Regex::new(
+    let use_re = graph_regex!(
         r#"(?m)^[ \t]*(?:pub(?:[ \t]*\([^)]*\))?[ \t]+)?use[ \t]+(crate|self|super)::([^;]*);"#,
-    )
-    .expect("valid Rust use regex");
+        "valid Rust use regex"
+    );
     let module_dir = rust_child_module_dir(path, src_root);
     for cap in use_re.captures_iter(content) {
         let Some(prefix_kind) = cap.get(1).map(|value| value.as_str()) else { continue };
@@ -671,7 +767,7 @@ fn rust_crate_module_dir(
 /// Checks whether the text immediately preceding a position contains
 /// a `#[cfg(test)]` attribute, meaning the declaration is test-only.
 fn is_cfg_test_guard(preceding_text: &str) -> bool {
-    let re = Regex::new(r#"#\[cfg\s*\(\s*test\s*\)\s*\]\s*$"#).expect("valid cfg test regex");
+    let re = graph_regex!(r#"#\[cfg\s*\(\s*test\s*\)\s*\]\s*$"#, "valid cfg test regex");
     re.is_match(preceding_text)
 }
 
@@ -688,10 +784,10 @@ fn collect_nested_children(
     let Some(module_dir) = module_mod_rs.parent() else { return };
     // Read the module file to find nested `mod` declarations.
     let Ok((content, _)) = read_file_safe(module_mod_rs, None, None) else { return };
-    let mod_re = Regex::new(
+    let mod_re = graph_regex!(
         r#"(?m)^\s*(?:pub(?:\s*\(\s*crate\s*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*[;{]"#,
-    )
-    .expect("valid nested mod regex");
+        "valid nested mod regex"
+    );
     for cap in mod_re.captures_iter(&content) {
         if let Some(name) = cap.get(1) {
             // Check for #[cfg(test)] guard on nested module.
@@ -719,8 +815,10 @@ fn go_imports(
     content: &str,
     by_path: &HashMap<PathBuf, FileInfo>,
 ) -> Vec<PathBuf> {
-    let re = Regex::new(r#"(?m)^\s*(?:import\s+)?(?:[._A-Za-z0-9-]+\s+)?\"([^\"]+)\""#)
-        .expect("valid Go import regex");
+    let re = graph_regex!(
+        r#"(?m)^\s*(?:import\s+)?(?:[._A-Za-z0-9-]+\s+)?\"([^\"]+)\""#,
+        "valid Go import regex"
+    );
     let Some((module_root, module_path)) = go_module(file.path.as_path()) else {
         return Vec::new();
     };
@@ -845,6 +943,19 @@ mod tests {
         };
 
         assert_eq!(traverse(&graph, &entry), vec![entry, dep, transitive]);
+    }
+
+    #[test]
+    fn c_includes_resolve_quoted_local_headers_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let entry = dir.path().join("main.cpp");
+        let header = dir.path().join("book.hpp");
+        std::fs::write(&entry, "").unwrap();
+        std::fs::write(&header, "").unwrap();
+        let canonical = header.canonicalize().unwrap();
+        let map = HashMap::from([(canonical.clone(), test_file(&header))]);
+        let content = "#include \"book.hpp\"\n# include <book.hpp>\n// #include \"book.hpp\"\n#include \"missing.h\"";
+        assert_eq!(c_local_includes(&entry, content, &map), vec![canonical]);
     }
 
     #[test]

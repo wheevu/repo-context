@@ -330,3 +330,87 @@ fn task_prompt_budget_includes_retrieval_header_in_the_cap() {
     assert!(context.len() / 4 <= 10);
     assert_eq!(report["stats"]["total_tokens_estimated_prompt"], context.len() / 4);
 }
+
+#[test]
+fn warm_index_does_not_rewrite_unchanged_imports_or_files() {
+    let fixture = Fixture::new();
+    let out = TempDir::new().unwrap();
+    let db = out.path().join("index.sqlite");
+    let index = || {
+        Command::new(assert_cmd::cargo::cargo_bin!("repo-context"))
+            .args(["index", "--path", fixture.root.to_str().unwrap(), "--db", db.to_str().unwrap()])
+            .assert()
+            .success();
+    };
+    index();
+    let connection = Connection::open(&db).unwrap();
+    connection.execute_batch("
+        CREATE TABLE writes(kind TEXT);
+        CREATE TRIGGER track_delete AFTER DELETE ON imports BEGIN INSERT INTO writes VALUES ('edge-delete'); END;
+        CREATE TRIGGER track_insert AFTER INSERT ON imports BEGIN INSERT INTO writes VALUES ('edge-insert'); END;
+        CREATE TRIGGER track_file AFTER UPDATE ON files BEGIN INSERT INTO writes VALUES ('file-update'); END;
+    ").unwrap();
+    index();
+    assert_eq!(
+        connection
+            .query_row("SELECT COUNT(*) FROM writes", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    fs::write(fixture.root.join("src/auth.rs"), "pub fn refresh_token() {}\n").unwrap();
+    index();
+    assert_eq!(
+        connection
+            .query_row("SELECT COUNT(*) FROM writes WHERE kind='edge-delete'", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        connection
+            .query_row("SELECT COUNT(*) FROM writes WHERE kind='edge-insert'", [], |row| row
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn python_graph_cache_reuses_and_invalidates_on_new_target() {
+    let fixture = TempDir::new().unwrap();
+    let output = TempDir::new().unwrap();
+    let root = fixture.path();
+    let db = output.path().join("index.sqlite");
+    fs::write(root.join("main.py"), "import helper\n").unwrap();
+    let index = |expect: &str| {
+        Command::new(assert_cmd::cargo::cargo_bin!("repo-context"))
+            .args(["index", "--path", root.to_str().unwrap(), "--db", db.to_str().unwrap()])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(expect));
+    };
+    index("graph cache: rebuilt");
+    index("graph cache: hit");
+    fs::write(root.join("helper.py"), "def hello(): pass\n").unwrap();
+    index("graph cache: rebuilt");
+    let conn = Connection::open(&db).unwrap();
+    assert_eq!(
+        conn.query_row(
+            "SELECT COUNT(*) FROM imports WHERE source_path='main.py' AND target_path='helper.py'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    index("graph cache: hit");
+    fs::write(root.join("main.py"), "print('changed')\n").unwrap();
+    index("graph cache: rebuilt");
+    assert_eq!(
+        conn.query_row("SELECT COUNT(*) FROM imports", [], |row| row.get::<_, i64>(0)).unwrap(),
+        0
+    );
+    fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+    index("graph cache: rebuilt");
+    index("graph cache: rebuilt");
+}

@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 pub const INDEX_SCHEMA_VERSION: &str = "1";
 pub const CHUNK_SCHEMA_FINGERPRINT: &str = "chunk-v1";
+const GRAPH_CACHE_FINGERPRINT: &str = "graph-v1-python-godot";
 
 pub struct IndexStore {
     path: PathBuf,
@@ -34,6 +35,7 @@ pub struct IndexRefresh {
     pub updated_files: usize,
     pub removed_files: usize,
     pub indexed_chunks: usize,
+    pub reused_graph: bool,
 }
 
 impl IndexStore {
@@ -88,29 +90,112 @@ impl IndexStore {
         &self.path
     }
 
+    /// Read and hash current decoded source contents once for freshness checks.
+    pub(crate) fn source_snapshot(files: &[FileInfo]) -> Result<HashMap<String, String>> {
+        files
+            .iter()
+            .map(|file| {
+                let digest = hash_file(&file.path)
+                    .with_context(|| format!("failed to hash {} for index", file.relative_path))?;
+                Ok((file.relative_path.clone(), digest))
+            })
+            .collect()
+    }
+
     /// Return relative paths whose source content or index configuration is stale.
     pub fn paths_needing_refresh(&self, files: &[FileInfo]) -> Result<HashSet<String>> {
+        self.stale_from_snapshot(&Self::source_snapshot(files)?)
+    }
+
+    pub(crate) fn stale_from_snapshot(
+        &self,
+        hashes: &HashMap<String, String>,
+    ) -> Result<HashSet<String>> {
         let mut stale = HashSet::new();
-        for file in files {
+        let mut lookup =
+            self.connection.prepare_cached("SELECT content_hash FROM files WHERE path = ?1")?;
+        for (path, current_hash) in hashes {
             if self.config_changed {
-                stale.insert(file.relative_path.clone());
+                stale.insert(path.clone());
                 continue;
             }
-            let current_hash = hash_file(&file.path)
-                .with_context(|| format!("failed to hash {} for index", file.relative_path))?;
-            let previous_hash: Option<String> = self
-                .connection
-                .query_row(
-                    "SELECT content_hash FROM files WHERE path = ?1",
-                    params![file.relative_path],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if previous_hash.as_deref() != Some(current_hash.as_str()) {
-                stale.insert(file.relative_path.clone());
+            let previous_hash: Option<String> =
+                lookup.query_row(params![path], |row| row.get(0)).optional()?;
+            if previous_hash.as_ref() != Some(current_hash) {
+                stale.insert(path.clone());
             }
         }
         Ok(stale)
+    }
+
+    /// Cache only resolvers whose output depends entirely on scanned paths and content.
+    /// Rust/Go inspect manifests or other files; C/JS may resolve unscanned symlinks.
+    pub(crate) fn graph_fingerprint(
+        files: &[FileInfo],
+        hashes: &HashMap<String, String>,
+    ) -> Option<String> {
+        if files.iter().any(|file| !crate::module::graph::cache_safe_resolver(file)) {
+            return None;
+        }
+        let mut identity: Vec<_> = files
+            .iter()
+            .map(|file| {
+                (
+                    file.relative_path.as_str(),
+                    normalize_abs(&file.path),
+                    file.extension.as_str(),
+                    hashes.get(&file.relative_path),
+                )
+            })
+            .collect();
+        identity.sort();
+        let bytes = serde_json::to_vec(&(GRAPH_CACHE_FINGERPRINT, identity)).ok()?;
+        Some(format!("{:x}", Sha256::digest(bytes)))
+    }
+
+    /// Reconstruct a graph from an exact matching cache generation. Metadata and
+    /// edges are read in one SQLite snapshot, even with concurrent writers.
+    pub(crate) fn cached_graph(
+        &self,
+        files: &[FileInfo],
+        fingerprint: &str,
+    ) -> Result<Option<ImportGraph>> {
+        if self.config_changed {
+            return Ok(None);
+        }
+        let tx = self.connection.unchecked_transaction()?;
+        if metadata(&tx, "graph_fingerprint")?.as_deref() != Some(fingerprint) {
+            return Ok(None);
+        }
+        let mut graph = ImportGraph::default();
+        let mut paths = HashMap::new();
+        for file in files {
+            let abs = normalize_abs(&file.path);
+            paths.insert(file.relative_path.as_str(), abs.clone());
+            graph.files.insert(abs.clone(), file.clone());
+            graph.edges.entry(abs).or_default();
+        }
+        let mut stmt = tx.prepare(
+            "SELECT source_path,target_path FROM imports ORDER BY source_path,target_path",
+        )?;
+        let rows =
+            stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (source, target) = row?;
+            let (Some(source), Some(target)) =
+                (paths.get(source.as_str()), paths.get(target.as_str()))
+            else {
+                return Ok(None);
+            };
+            graph.edges.entry(source.clone()).or_default().push(target.clone());
+            graph.reverse.entry(target.clone()).or_default().push(source.clone());
+            *graph.incoming.entry(target.clone()).or_insert(0) += 1;
+        }
+        for edges in graph.edges.values_mut().chain(graph.reverse.values_mut()) {
+            edges.sort();
+            edges.dedup();
+        }
+        Ok(Some(graph))
     }
 
     /// Refresh the index atomically from an already-redacted corpus.
@@ -121,8 +206,21 @@ impl IndexStore {
         graph: &ImportGraph,
         root_path: &Path,
     ) -> Result<IndexRefresh> {
+        self.refresh_checked(files, chunks, graph, root_path, None, None, false)
+    }
+
+    pub(crate) fn refresh_checked(
+        &mut self,
+        files: &[FileInfo],
+        chunks: &[Chunk],
+        graph: &ImportGraph,
+        root_path: &Path,
+        expected: Option<&HashMap<String, String>>,
+        graph_fingerprint: Option<&str>,
+        reused_graph: bool,
+    ) -> Result<IndexRefresh> {
         let tx = self.connection.transaction()?;
-        let mut refresh = IndexRefresh::default();
+        let mut refresh = IndexRefresh { reused_graph, ..Default::default() };
         let current_paths: HashSet<&str> =
             files.iter().map(|file| file.relative_path.as_str()).collect();
 
@@ -148,6 +246,11 @@ impl IndexStore {
         for file in files {
             let raw_hash = hash_file(&file.path)
                 .with_context(|| format!("failed to hash {} for index", file.relative_path))?;
+            if let Some(expected) = expected {
+                if expected.get(&file.relative_path) != Some(&raw_hash) {
+                    anyhow::bail!("source changed during index refresh: {}", file.relative_path);
+                }
+            }
             let previous_hash: Option<String> = tx
                 .query_row(
                     "SELECT content_hash FROM files WHERE path = ?1",
@@ -169,7 +272,15 @@ impl IndexStore {
                    extension = excluded.extension,
                    priority = excluded.priority,
                    tags = excluded.tags,
-                   classification = excluded.classification",
+                   classification = excluded.classification
+                 WHERE files.file_id IS NOT excluded.file_id
+                    OR files.content_hash IS NOT excluded.content_hash
+                    OR files.size_bytes IS NOT excluded.size_bytes
+                    OR files.language IS NOT excluded.language
+                    OR files.extension IS NOT excluded.extension
+                    OR files.priority IS NOT excluded.priority
+                    OR files.tags IS NOT excluded.tags
+                    OR files.classification IS NOT excluded.classification",
                 params![
                     file.relative_path,
                     file.id,
@@ -197,7 +308,6 @@ impl IndexStore {
             }
         }
 
-        tx.execute("DELETE FROM imports", [])?;
         let relative_by_absolute: HashMap<PathBuf, &str> = files
             .iter()
             .map(|file| (normalize_abs(&file.path), file.relative_path.as_str()))
@@ -212,9 +322,21 @@ impl IndexStore {
                 import_rows.push(((*source).to_string(), (*target).to_string()));
             }
         }
-        import_rows.sort();
-        import_rows.dedup();
-        for (source, target) in import_rows {
+        let desired: BTreeSet<(String, String)> = import_rows.into_iter().collect();
+        let existing: BTreeSet<(String, String)> = {
+            let mut statement = tx.prepare("SELECT source_path, target_path FROM imports")?;
+            let rows = statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+            rows
+        };
+        for (source, target) in existing.difference(&desired) {
+            tx.execute(
+                "DELETE FROM imports WHERE source_path = ?1 AND target_path = ?2",
+                params![source, target],
+            )?;
+        }
+        for (source, target) in desired.difference(&existing) {
             tx.execute(
                 "INSERT INTO imports (source_path, target_path) VALUES (?1, ?2)",
                 params![source, target],
@@ -227,6 +349,7 @@ impl IndexStore {
         set_metadata_tx(&tx, "redaction_fingerprint", &self.redaction_fingerprint)?;
         set_metadata_tx(&tx, "chunk_fingerprint", CHUNK_SCHEMA_FINGERPRINT)?;
         set_metadata_tx(&tx, "redacted", "true")?;
+        set_metadata_tx(&tx, "graph_fingerprint", graph_fingerprint.unwrap_or(""))?;
         refresh.indexed_chunks =
             tx.query_row("SELECT COUNT(*) FROM chunks", [], |row| row.get(0))?;
         tx.commit()?;
@@ -446,7 +569,7 @@ fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
 fn set_metadata_tx(transaction: &rusqlite::Transaction<'_>, key: &str, value: &str) -> Result<()> {
     transaction.execute(
         "INSERT INTO metadata (key, value) VALUES (?1, ?2)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE metadata.value IS NOT excluded.value",
         params![key, value],
     )?;
     Ok(())

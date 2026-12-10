@@ -50,6 +50,8 @@ Export complete:
   wrote: ~/rc-output/tokio/focus_lib/tokio_focus_lib_report.json
 ```
 
+Focused scans also follow literal quoted C/C++ includes resolved relative to the including file within the scanned repository. System headers, macro includes, and build-specific include paths are outside this heuristic.
+
 The focused context pack starts with the selected module, then follows the relevant Rust graph:
 
 ````markdown
@@ -285,3 +287,16 @@ cargo clippy --all-targets --all-features --locked -- -D warnings
 cargo test --all-targets --locked
 cargo build --release --locked
 ```
+
+## Retrieval implementation notes
+Task support lookup precomputes absolute-to-relative paths and per-path chunk lists. BM25 retains only query-term frequencies and document lengths, preserving the scoring formula and deterministic ordering. Index freshness lookup reuses a prepared statement. The original content-hash validation remains in place; a full graph cache and eliminating repeated hash reads safely under concurrent file modification remain separate investigations.
+
+Import-graph construction also caches the 16 static regex patterns for the process lifetime and skips reading files for which no import resolver exists. Existing resolver semantics and content-hash checks are retained.
+
+Warm index refresh now writes only changed file metadata and added/removed import edges. A trigger-based regression test verifies that an unchanged second refresh causes zero file-row updates and zero import inserts/deletes; changing an import removes only that edge. Graph resolution itself still runs on each invocation.
+
+### Conservative graph reuse
+The local `index` command reuses the existing resolved graph when the complete scanned path/content fingerprint matches, including resolved path identity, file extension and a graph resolver version. This initial cache lane covers Python and Godot resolvers and files without resolvers. Mixed repositories containing C/C++, JavaScript/TypeScript/Svelte, Rust or Go rebuild the graph: these resolvers may follow external symlinks, manifests or neighboring files. New/deleted/modified files invalidate the whole eligible graph. Reads of metadata and edges share a SQLite snapshot, and source hashes are checked again before publishing the index transaction; a changed source aborts the transaction. This is a conservative whole-generation cache, not incremental per-edge parsing. Task export still builds its live graph; a direct export invalidates the persisted graph fingerprint. Files changing and reverting between reads are outside this consistency check.
+
+### Local CLI deployment (2026-11-28)
+Built with cargo build --release --locked --bin repo-context, then tested the candidate and installed executable against a temporary Python import fixture. Installed atomically at ~/.cargo/bin/repo-context; previous executable retained at ~/Scratch/repo-context-cli-rollback-20261128/repo-context.previous. Installed version remains 0.2.0. No remote publication.
